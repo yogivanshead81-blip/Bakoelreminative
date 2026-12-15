@@ -117,22 +117,49 @@ class RoomRepository(
                 return Result.failure(IllegalArgumentException("Room tidak ditemukan."))
             }
 
-            val currentPlayers = parsePlayers(snap.child("players"))
-            if (currentPlayers.size !in 2..10) {
+            val sortedPlayers = parsePlayers(snap.child("players")).sortedBy { it.seatIndex }
+            val playerCount = sortedPlayers.size
+            if (playerCount !in 2..10) {
                 return Result.failure(IllegalStateException("Butuh 2 sampai 10 pemain untuk memulai."))
             }
 
             val currentRound = (snap.child("roundNumber").getValue(Int::class.java) ?: 0) + 1
             val currentDirection = snap.child("turnDirection").getValue(Int::class.java) ?: 1
 
-            val dealt = RemiRuleEngine.dealNewRound(
-                players = currentPlayers.sortedBy { it.seatIndex },
-                roundNumber = currentRound,
-                turnDirection = currentDirection
+            val deck = RemiRuleEngine.createDeck(playerCount = playerCount, shuffle = true).toMutableList()
+            val cardsPerPlayer = RemiRuleEngine.initialCardsPerPlayer(playerCount)
+
+            val dealtPlayers = sortedPlayers.map { player ->
+                val hand = mutableListOf<Card>()
+                repeat(cardsPerPlayer) {
+                    if (deck.isNotEmpty()) {
+                        hand.add(deck.removeAt(deck.lastIndex))
+                    }
+                }
+                player.copy(
+                    hand = hand,
+                    melds = emptyList()
+                )
+            }
+
+            val jokerTemplate = if (deck.isNotEmpty()) {
+                deck.removeAt(deck.lastIndex)
+            } else {
+                Card(id = "joker-fallback", rank = Rank.ACE, suit = Suit.SPADES)
+            }
+
+            val firstDiscardCard = if (deck.isNotEmpty()) {
+                deck.removeAt(deck.lastIndex)
+            } else {
+                Card(id = "discard-fallback", rank = Rank.TWO, suit = Suit.HEARTS)
+            }
+
+            val initialDiscard = listOf(
+                DiscardEntry(card = firstDiscardCard, discardedByPlayerId = "")
             )
 
-            val starterSeat = dealt.players.firstOrNull()?.seatIndex ?: 0
-            val playersMap = dealt.players.associate { p ->
+            val starterSeat = dealtPlayers.firstOrNull()?.seatIndex ?: 0
+            val playersMap = dealtPlayers.associate { p ->
                 p.id to mapOf(
                     "id" to p.id,
                     "name" to p.name,
@@ -146,11 +173,11 @@ class RoomRepository(
             val updates = mapOf<String, Any>(
                 "status" to "PLAYING",
                 "roundNumber" to currentRound,
-                "turnDirection" to dealt.turnDirection,
+                "turnDirection" to currentDirection,
                 "currentTurnSeat" to starterSeat,
-                "jokerTemplate" to cardToMap(dealt.jokerTemplate),
-                "drawPile" to dealt.drawPile.map { cardToMap(it) },
-                "discardPile" to dealt.discardPile.map { entry ->
+                "jokerTemplate" to cardToMap(jokerTemplate),
+                "drawPile" to deck.map { cardToMap(it) },
+                "discardPile" to initialDiscard.map { entry ->
                     mapOf(
                         "card" to cardToMap(entry.card),
                         "discardedByPlayerId" to entry.discardedByPlayerId
