@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "921175282476",
+    "project_id": "remi-native-mabar",
+    "storage_bucket": "remi-native-mabar.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:921175282476:android:df51d351c7f8ebc07ed289",
+        "android_client_info": {
+          "package_name": "com.bakoel.reminative"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA27SX5IeHyte6TRrhKJcJDWY5qoMLhBxk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
