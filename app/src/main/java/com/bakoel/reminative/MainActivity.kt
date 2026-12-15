@@ -115,7 +115,8 @@ fun RemiAppRoot(
         if (isExecutingBotTurn) return@LaunchedEffect
 
         val activePlayer = room.players.firstOrNull { it.seatIndex == room.currentTurnSeat }
-        if (!BotTurnExecutor.isBotPlayer(activePlayer)) return@LaunchedEffect
+        if (activePlayer == null || !BotTurnExecutor.isBotPlayer(activePlayer)) return@LaunchedEffect
+        val botPlayer = activePlayer
 
         val joker = room.jokerTemplate ?: return@LaunchedEffect
         isExecutingBotTurn = true
@@ -123,7 +124,7 @@ fun RemiAppRoot(
             delay(750L)
             val turnRes = BotTurnExecutor.executeSimpleTurn(
                 players = room.players,
-                botPlayerId = activePlayer.id,
+                botPlayerId = botPlayer.id,
                 drawPile = room.drawPile,
                 discardPile = room.discardPile,
                 currentTurnSeat = room.currentTurnSeat,
@@ -133,9 +134,9 @@ fun RemiAppRoot(
             turnRes.onSuccess { outcome ->
                 repository.applyTurnOutcome(code, outcome).onSuccess {
                     statusBanner = if (outcome.roundEnded) {
-                        "Ronde selesai! Giliran ${activePlayer.name} menutup ronde."
+                        "Ronde selesai! Giliran ${botPlayer.name} menutup ronde."
                     } else {
-                        "${activePlayer.name} selesai bermain."
+                        "${botPlayer.name} selesai bermain."
                     }
                 }.onFailure { err ->
                     statusBanner = "Gagal sinkron giliran bot: ${err.message}"
@@ -146,6 +147,7 @@ fun RemiAppRoot(
         } finally {
             isExecutingBotTurn = false
         }
+    }
     }
 
 
