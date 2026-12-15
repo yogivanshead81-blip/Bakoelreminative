@@ -275,6 +275,7 @@ fun RemiAppRoot(
                     players = currentRoom.players,
                     activePlayerId = localPlayerId,
                     discardPile = currentRoom.discardPile,
+                    drawPile = currentRoom.drawPile,
                     fromIndex = startIdx,
                     handCardsForBottomMeld = selectedCards,
                     currentTurnSeat = currentRoom.currentTurnSeat,
@@ -299,6 +300,7 @@ fun RemiAppRoot(
                     activePlayerId = localPlayerId,
                     selectedHandCards = selectedCards,
                     discardPile = currentRoom.discardPile,
+                    drawPile = currentRoom.drawPile,
                     currentTurnSeat = currentRoom.currentTurnSeat,
                     turnDirection = currentRoom.turnDirection,
                     jokerTemplate = joker
