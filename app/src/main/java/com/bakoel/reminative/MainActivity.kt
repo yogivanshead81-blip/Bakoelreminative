@@ -8,8 +8,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,10 +15,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -33,7 +31,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,21 +44,22 @@ import androidx.compose.ui.unit.sp
 import com.bakoel.reminative.data.RoomRepository
 import com.bakoel.reminative.data.RoomSnapshot
 import com.bakoel.reminative.engine.BotTurnExecutor
-import kotlinx.coroutines.delay
 import com.bakoel.reminative.engine.Card
-import com.bakoel.reminative.engine.DiscardEntry
 import com.bakoel.reminative.engine.GameActionEngine
 import com.bakoel.reminative.engine.PlayerState
 import com.bakoel.reminative.engine.Suit
-import com.google.firebase.database.FirebaseDatabase
+import com.bakoel.reminative.engine.TurnActionOutcome
+import com.google.firebase.FirebaseApp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val repository = RoomRepository(FirebaseDatabase.getInstance())
-        val localPlayerId = UUID.randomUUID().toString().take(8)
+        FirebaseApp.initializeApp(this)
+        val repository = RoomRepository()
+        val localPlayerId = "player_" + UUID.randomUUID().toString().take(8)
 
         setContent {
             MaterialTheme {
@@ -92,7 +90,7 @@ fun RemiAppRoot(
     var statusBanner by remember { mutableStateOf("Siap bermain Remi Native Mabar.") }
     var selectedHandCardIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var selectedDiscardStartIndex by remember { mutableStateOf<Int?>(null) }
-    var closingTargetPlayerId by remember { mutableStateOf<String?>(null) }
+    var isExecutingBotTurn by remember { mutableStateOf(false) }
 
     LaunchedEffect(activeRoomCode) {
         val code = activeRoomCode ?: return@LaunchedEffect
@@ -101,7 +99,6 @@ fun RemiAppRoot(
         }
     }
 
-    var isExecutingBotTurn by remember { mutableStateOf(false) }
     LaunchedEffect(
         roomState?.status,
         roomState?.currentTurnSeat,
@@ -134,22 +131,32 @@ fun RemiAppRoot(
             turnRes.onSuccess { outcome ->
                 repository.applyTurnOutcome(code, outcome).onSuccess {
                     statusBanner = if (outcome.roundEnded) {
-                        "Ronde selesai! Giliran ${botPlayer.name} menutup ronde."
+                        "Ronde selesai! Giliran " + botPlayer.name + " menutup ronde."
                     } else {
-                        "${botPlayer.name} selesai bermain."
+                        botPlayer.name + " selesai bermain."
                     }
                 }.onFailure { err ->
-                    statusBanner = "Gagal sinkron giliran bot: ${err.message}"
+                    statusBanner = "Gagal sinkron giliran bot: " + (err.message ?: "")
                 }
             }.onFailure { err ->
-                statusBanner = "Error giliran bot: ${err.message}"
+                statusBanner = "Error giliran bot: " + (err.message ?: "")
             }
         } finally {
             isExecutingBotTurn = false
         }
     }
-    }
 
+    fun applyOutcome(code: String, outcome: TurnActionOutcome, fallbackMsg: String) {
+        scope.launch {
+            repository.applyTurnOutcome(code, outcome).onSuccess {
+                selectedHandCardIds = emptySet()
+                selectedDiscardStartIndex = null
+                statusBanner = outcome.message.ifBlank { fallbackMsg }
+            }.onFailure { err ->
+                statusBanner = "Gagal menyimpan aksi: " + (err.message ?: "")
+            }
+        }
+    }
 
     val currentRoom = roomState
     if (activeRoomCode == null || currentRoom == null) {
@@ -165,15 +172,15 @@ fun RemiAppRoot(
                     val res = repository.createRoom(localPlayerId, cleanName)
                     res.onSuccess { code ->
                         activeRoomCode = code
-                        statusBanner = "Room $code dibuat. Bagikan kode ke teman."
+                        statusBanner = "Room " + code + " dibuat. Bisa tambah bot atau bagikan kode."
                     }.onFailure { err ->
-                        statusBanner = "Gagal buat room: ${err.message}"
+                        statusBanner = "Gagal buat room: " + (err.message ?: "")
                     }
                 }
             },
             onJoinRoom = {
-                val code = joinCodeInput.trim()
                 val cleanName = playerName.trim().ifEmpty { "Pemain" }
+                val code = joinCodeInput.trim()
                 if (code.length != 4) {
                     statusBanner = "Masukkan kode room 4 digit."
                     return@LobbyScreen
@@ -182,9 +189,9 @@ fun RemiAppRoot(
                     val res = repository.joinRoom(code, localPlayerId, cleanName)
                     res.onSuccess {
                         activeRoomCode = code
-                        statusBanner = "Bergabung ke room $code."
+                        statusBanner = "Berhasil bergabung ke room " + code + "."
                     }.onFailure { err ->
-                        statusBanner = "Gagal gabung room: ${err.message}"
+                        statusBanner = "Gagal gabung room: " + (err.message ?: "")
                     }
                 }
             }
@@ -195,27 +202,33 @@ fun RemiAppRoot(
             localPlayerId = localPlayerId,
             statusBanner = statusBanner,
             onAddBot = {
-                    scope.launch {
-                        val code = activeRoomCode ?: return@launch
-                        val res = repository.addBotPlayer(code)
-                        res.onSuccess {
-                            statusBanner = "Bot ditambahkan ke room $code."
-                        }.onFailure { err ->
-                            statusBanner = "Gagal tambah bot: ${err.message}"
-                        }
+                scope.launch {
+                    val res = repository.addBotPlayer(currentRoom.roomCode)
+                    res.onSuccess {
+                        statusBanner = "Bot ditambahkan ke room " + currentRoom.roomCode + "."
+                    }.onFailure { err ->
+                        statusBanner = "Gagal tambah bot: " + (err.message ?: "")
                     }
-                },
-                onStartGame = {
+                }
+            },
+            onStartGame = {
                 scope.launch {
                     val res = repository.startNewRound(currentRoom.roomCode)
-                    res.onFailure { err ->
-                        statusBanner = "Tidak bisa mulai ronde: ${err.message}"
+                    res.onSuccess {
+                        selectedHandCardIds = emptySet()
+                        selectedDiscardStartIndex = null
+                        statusBanner = "Ronde dimulai!"
+                    }.onFailure { err ->
+                        statusBanner = "Gagal mulai ronde: " + (err.message ?: "")
                     }
                 }
             },
             onLeaveRoom = {
                 activeRoomCode = null
                 roomState = null
+                selectedHandCardIds = emptySet()
+                selectedDiscardStartIndex = null
+                statusBanner = "Keluar dari room."
             }
         )
     } else {
@@ -224,6 +237,7 @@ fun RemiAppRoot(
             localPlayerId = localPlayerId,
             statusBanner = statusBanner,
             selectedHandCardIds = selectedHandCardIds,
+            selectedDiscardStartIndex = selectedDiscardStartIndex,
             onToggleHandCard = { cardId ->
                 selectedHandCardIds = if (selectedHandCardIds.contains(cardId)) {
                     selectedHandCardIds - cardId
@@ -231,164 +245,117 @@ fun RemiAppRoot(
                     selectedHandCardIds + cardId
                 }
             },
-            selectedDiscardStartIndex = selectedDiscardStartIndex,
             onSelectDiscardIndex = { idx ->
                 selectedDiscardStartIndex = if (selectedDiscardStartIndex == idx) null else idx
             },
-            closingTargetPlayerId = closingTargetPlayerId,
-            onSelectClosingTarget = { targetId ->
-                closingTargetPlayerId = if (closingTargetPlayerId == targetId) null else targetId
-            },
             onDrawClosed = {
-                val joker = currentRoom.jokerTemplate ?: return@TableScreen
-                val outcome = GameActionEngine.drawClosedCard(
+                GameActionEngine.drawClosedCard(
                     players = currentRoom.players,
                     activePlayerId = localPlayerId,
                     drawPile = currentRoom.drawPile,
                     discardPile = currentRoom.discardPile,
                     currentTurnSeat = currentRoom.currentTurnSeat,
                     turnDirection = currentRoom.turnDirection
-                )
-                outcome.onSuccess { res ->
-                    statusBanner = res.message
-                    syncRoomState(currentRoom.roomCode, res.nextPlayers, res.nextDrawPile, res.nextDiscardPile, res.nextTurnSeat, res.nextTurnDirection, if (res.roundEnded) "ROUND_END" else "PLAYING", joker)
+                ).onSuccess { outcome ->
+                    applyOutcome(currentRoom.roomCode, outcome, "Ambil kartu tertutup.")
                 }.onFailure { err ->
-                    statusBanner = err.message ?: "Aksi gagal."
+                    statusBanner = err.message ?: "Tidak bisa ambil kartu tertutup."
                 }
             },
             onTakeDiscard = {
-                val joker = currentRoom.jokerTemplate ?: return@TableScreen
-                val fromIdx = selectedDiscardStartIndex
-                if (fromIdx == null) {
-                    statusBanner = "Pilih kartu buangan (mulai dari kartu terbawah yang ingin diambil) terlebih dahulu."
+                val startIdx = selectedDiscardStartIndex
+                if (startIdx == null) {
+                    statusBanner = "Pilih kartu buangan terlebih dahulu."
                     return@TableScreen
                 }
-                val me = currentRoom.players.firstOrNull { it.id == localPlayerId } ?: return@TableScreen
-                val handCardsChosen = me.hand.filter { selectedHandCardIds.contains(it.id) }
-                val outcome = GameActionEngine.takeFromDiscardPile(
+                val joker = currentRoom.jokerTemplate ?: return@TableScreen
+                val selectedCards = currentRoom.handCardsFor(localPlayerId)
+                    .filter { selectedHandCardIds.contains(it.id) }
+                GameActionEngine.takeFromDiscardPile(
                     players = currentRoom.players,
                     activePlayerId = localPlayerId,
-                    drawPile = currentRoom.drawPile,
                     discardPile = currentRoom.discardPile,
-                    fromIndex = fromIdx,
-                    handCardsForBottomMeld = handCardsChosen,
+                    startIndex = startIdx,
+                    handCardsForBottomMeld = selectedCards,
+                    drawPile = currentRoom.drawPile,
                     currentTurnSeat = currentRoom.currentTurnSeat,
                     turnDirection = currentRoom.turnDirection,
                     jokerTemplate = joker
-                )
-                outcome.onSuccess { res ->
-                    selectedHandCardIds = emptySet()
-                    selectedDiscardStartIndex = null
-                    statusBanner = res.message
-                    syncRoomState(currentRoom.roomCode, res.nextPlayers, res.nextDrawPile, res.nextDiscardPile, res.nextTurnSeat, res.nextTurnDirection, if (res.roundEnded) "ROUND_END" else "PLAYING", joker)
+                ).onSuccess { outcome ->
+                    applyOutcome(currentRoom.roomCode, outcome, "Ambil kartu buangan.")
                 }.onFailure { err ->
-                    statusBanner = err.message ?: "Gagal ambil buangan."
+                    statusBanner = err.message ?: "Tidak bisa ambil kartu buangan."
                 }
             },
             onPlayMeld = {
                 val joker = currentRoom.jokerTemplate ?: return@TableScreen
-                val me = currentRoom.players.firstOrNull { it.id == localPlayerId } ?: return@TableScreen
-                val chosenCards = me.hand.filter { selectedHandCardIds.contains(it.id) }
-                val outcome = GameActionEngine.playMeldFromHand(
+                val selectedCards = currentRoom.handCardsFor(localPlayerId)
+                    .filter { selectedHandCardIds.contains(it.id) }
+                if (selectedCards.isEmpty()) {
+                    statusBanner = "Pilih kartu di tangan untuk turun set."
+                    return@TableScreen
+                }
+                GameActionEngine.playMeldFromHand(
                     players = currentRoom.players,
                     activePlayerId = localPlayerId,
-                    selectedHandCards = chosenCards,
+                    selectedCards = selectedCards,
                     drawPile = currentRoom.drawPile,
                     discardPile = currentRoom.discardPile,
                     currentTurnSeat = currentRoom.currentTurnSeat,
                     turnDirection = currentRoom.turnDirection,
                     jokerTemplate = joker
-                )
-                outcome.onSuccess { res ->
-                    selectedHandCardIds = emptySet()
-                    statusBanner = res.message
-                    syncRoomState(currentRoom.roomCode, res.nextPlayers, res.nextDrawPile, res.nextDiscardPile, res.nextTurnSeat, res.nextTurnDirection, if (res.roundEnded) "ROUND_END" else "PLAYING", joker)
+                ).onSuccess { outcome ->
+                    applyOutcome(currentRoom.roomCode, outcome, "Set berhasil diturunkan.")
                 }.onFailure { err ->
-                    statusBanner = err.message ?: "Kombinasi tidak sah."
+                    statusBanner = err.message ?: "Kombinasi set belum valid."
                 }
             },
             onDiscardSelected = {
                 val joker = currentRoom.jokerTemplate ?: return@TableScreen
-                if (selectedHandCardIds.size != 1) {
+                val selectedCards = currentRoom.handCardsFor(localPlayerId)
+                    .filter { selectedHandCardIds.contains(it.id) }
+                if (selectedCards.size != 1) {
                     statusBanner = "Pilih tepat 1 kartu di tangan untuk dibuang."
                     return@TableScreen
                 }
-                val me = currentRoom.players.firstOrNull { it.id == localPlayerId } ?: return@TableScreen
-                val cardToDrop = me.hand.firstOrNull { it.id == selectedHandCardIds.first() } ?: return@TableScreen
-                val topDiscardSourceId = currentRoom.discardPile.lastOrNull()?.discardedByPlayerId
-
-                val outcome = GameActionEngine.discardCard(
+                GameActionEngine.discardCard(
                     players = currentRoom.players,
                     activePlayerId = localPlayerId,
-                    cardToDiscard = cardToDrop,
+                    cardToDiscard = selectedCards.first(),
                     drawPile = currentRoom.drawPile,
                     discardPile = currentRoom.discardPile,
                     currentTurnSeat = currentRoom.currentTurnSeat,
                     turnDirection = currentRoom.turnDirection,
-                    jokerTemplate = joker,
-                    closingTargetPlayerId = closingTargetPlayerId,
-                    closingCardSourcePlayerId = topDiscardSourceId
-                )
-                outcome.onSuccess { res ->
-                    selectedHandCardIds = emptySet()
-                    selectedDiscardStartIndex = null
-                    closingTargetPlayerId = null
-                    statusBanner = res.roundEndResult?.reason ?: res.message
-                    syncRoomState(currentRoom.roomCode, res.nextPlayers, res.nextDrawPile, res.nextDiscardPile, res.nextTurnSeat, res.nextTurnDirection, if (res.roundEnded) "ROUND_END" else "PLAYING", joker)
+                    jokerTemplate = joker
+                ).onSuccess { outcome ->
+                    applyOutcome(currentRoom.roomCode, outcome, "Kartu dibuang.")
                 }.onFailure { err ->
                     statusBanner = err.message ?: "Tidak bisa membuang kartu."
                 }
             },
-            onNextRound = {
-                scope.launch {
-                    repository.startNewRound(currentRoom.roomCode)
+            onNextRoundOrLobby = {
+                val isHost = currentRoom.hostId == localPlayerId
+                if (isHost) {
+                    scope.launch {
+                        val res = repository.startNewRound(currentRoom.roomCode)
+                        res.onSuccess {
+                            selectedHandCardIds = emptySet()
+                            selectedDiscardStartIndex = null
+                            statusBanner = "Ronde berikutnya dimulai!"
+                        }.onFailure { err ->
+                            statusBanner = "Gagal mulai ronde baru: " + (err.message ?: "")
+                        }
+                    }
+                } else {
+                    statusBanner = "Menunggu Host memulai ronde berikutnya."
                 }
             }
         )
     }
 }
 
-private fun syncRoomState(
-    roomCode: String,
-    players: List<PlayerState>,
-    drawPile: List<Card>,
-    discardPile: List<DiscardEntry>,
-    turnSeat: Int,
-    turnDirection: Int,
-    status: String,
-    jokerTemplate: Card
-) {
-    val ref = FirebaseDatabase.getInstance().getReference("remi_rooms").child(roomCode)
-    val playersMap = players.associate { p ->
-        p.id to mapOf(
-            "id" to p.id,
-            "name" to p.name,
-            "seatIndex" to p.seatIndex,
-            "score" to p.score,
-            "hand" to p.hand.map { mapOf("id" to it.id, "rank" to it.rank.name, "suit" to it.suit.name) },
-            "melds" to p.melds.map { m ->
-                mapOf(
-                    "cards" to m.cards.map { mapOf("id" to it.id, "rank" to it.rank.name, "suit" to it.suit.name) },
-                    "effectiveRanks" to m.effectiveRanks.mapValues { it.value.name }
-                )
-            }
-        )
-    }
-    val updates = mapOf<String, Any>(
-        "status" to status,
-        "turnDirection" to turnDirection,
-        "currentTurnSeat" to turnSeat,
-        "jokerTemplate" to mapOf("id" to jokerTemplate.id, "rank" to jokerTemplate.rank.name, "suit" to jokerTemplate.suit.name),
-        "drawPile" to drawPile.map { mapOf("id" to it.id, "rank" to it.rank.name, "suit" to it.suit.name) },
-        "discardPile" to discardPile.map {
-            mapOf(
-                "card" to mapOf("id" to it.card.id, "rank" to it.card.rank.name, "suit" to it.card.suit.name),
-                "discardedByPlayerId" to it.discardedByPlayerId
-            )
-        },
-        "players" to playersMap
-    )
-    ref.updateChildren(updates)
+private fun RoomSnapshot.handCardsFor(playerId: String): List<Card> {
+    return players.firstOrNull { it.id == playerId }?.hand ?: emptyList()
 }
 
 @Composable
@@ -402,14 +369,15 @@ private fun LobbyScreen(
     onJoinRoom: () -> Unit
 ) {
     Column(
-        modifier = Modifier.fillMaxSize().padding(20.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(20.dp),
         verticalArrangement = Arrangement.Center
     ) {
         Text("Remi Native Mabar", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
-        Text(statusBanner, style = MaterialTheme.typography.bodyMedium)
-        Spacer(Modifier.height(20.dp))
-
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(statusBanner, style = MaterialTheme.typography.bodySmall)
+        Spacer(modifier = Modifier.height(16.dp))
         OutlinedTextField(
             value = playerName,
             onValueChange = onNameChange,
@@ -417,17 +385,14 @@ private fun LobbyScreen(
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(12.dp))
-
+        Spacer(modifier = Modifier.height(12.dp))
         Button(
             onClick = onCreateRoom,
             modifier = Modifier.fillMaxWidth()
         ) {
             Text("Buat Room (Kode 4 Digit)")
         }
-
-        Spacer(Modifier.height(24.dp))
-
+        Spacer(modifier = Modifier.height(20.dp))
         OutlinedTextField(
             value = joinCodeInput,
             onValueChange = onJoinCodeChange,
@@ -435,8 +400,7 @@ private fun LobbyScreen(
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(12.dp))
-
+        Spacer(modifier = Modifier.height(10.dp))
         OutlinedButton(
             onClick = onJoinRoom,
             modifier = Modifier.fillMaxWidth()
@@ -457,25 +421,35 @@ private fun RoomWaitingScreen(
 ) {
     val isHost = room.hostId == localPlayerId
     Column(
-        modifier = Modifier.fillMaxSize().padding(20.dp)
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(20.dp)
     ) {
-        Text("Room Kode: ${room.roomCode}", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-        Text("Jumlah Pemain: ${room.players.size} / 10")
-        Spacer(Modifier.height(6.dp))
+        Text("Room Kode: " + room.roomCode, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        Text("Jumlah Pemain: " + room.players.size + " / 10")
+        Spacer(modifier = Modifier.height(6.dp))
         Text(statusBanner, style = MaterialTheme.typography.bodySmall)
-        Spacer(Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(16.dp))
 
         LazyColumn(modifier = Modifier.weight(1f)) {
             itemsIndexed(room.players) { index, player ->
                 Card(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
                 ) {
                     Row(
                         modifier = Modifier.padding(12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("${index + 1}. ${player.name}", fontWeight = FontWeight.SemiBold)
-                        Text(if (player.id == room.hostId) "Host" else "Pemain")
+                        Text((index + 1).toString() + ". " + player.name, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            when {
+                                player.id == room.hostId -> "Host"
+                                BotTurnExecutor.isBotPlayer(player) -> "Bot"
+                                else -> "Pemain"
+                            }
+                        )
                     }
                 }
             }
@@ -497,7 +471,7 @@ private fun RoomWaitingScreen(
             ) {
                 Text("Mulai Ronde")
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(8.dp))
         }
 
         OutlinedButton(
@@ -509,126 +483,84 @@ private fun RoomWaitingScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TableScreen(
     room: RoomSnapshot,
     localPlayerId: String,
     statusBanner: String,
     selectedHandCardIds: Set<String>,
-    onToggleHandCard: (String) -> Unit,
     selectedDiscardStartIndex: Int?,
+    onToggleHandCard: (String) -> Unit,
     onSelectDiscardIndex: (Int) -> Unit,
-    closingTargetPlayerId: String?,
-    onSelectClosingTarget: (String) -> Unit,
     onDrawClosed: () -> Unit,
     onTakeDiscard: () -> Unit,
     onPlayMeld: () -> Unit,
     onDiscardSelected: () -> Unit,
-    onNextRound: () -> Unit
+    onNextRoundOrLobby: () -> Unit
 ) {
-    val me = room.players.firstOrNull { it.id == localPlayerId }
     val activePlayer = room.players.firstOrNull { it.seatIndex == room.currentTurnSeat }
-    val isMyTurn = activePlayer?.id == localPlayerId
-    val directionText = if (room.turnDirection >= 0) "Searah" else "Berbalik"
+    val isMyTurn = room.status == "PLAYING" && activePlayer?.id == localPlayerId
+    val me: PlayerState? = room.players.firstOrNull { it.id == localPlayerId }
 
     Column(
-        modifier = Modifier.fillMaxSize().padding(12.dp)
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(14.dp)
     ) {
-        Text("Room ${room.roomCode} • Arah: $directionText", fontWeight = FontWeight.Bold)
-        Text("Giliran: ${activePlayer?.name ?: "-"}${if (isMyTurn) " (Giliranmu)" else ""}")
+        Text(
+            "Room " + room.roomCode + " • Ronde " + room.roundNumber + " • " + room.status,
+            fontWeight = FontWeight.Bold
+        )
+        Text("Giliran: " + (activePlayer?.name ?: "-"), style = MaterialTheme.typography.bodyMedium)
         Text(statusBanner, style = MaterialTheme.typography.bodySmall)
-        Spacer(Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-        // Skor pemain
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            itemsIndexed(room.players) { _, p ->
-                val isSelectedTarget = closingTargetPlayerId == p.id
-                Card(
-                    border = if (isSelectedTarget) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
-                    modifier = Modifier.clickable {
-                        if (p.id != localPlayerId) onSelectClosingTarget(p.id)
-                    }
-                ) {
-                    Column(modifier = Modifier.padding(8.dp)) {
-                        Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        Text("Skor: ${p.score}", fontSize = 12.sp)
-                        Text("Kartu: ${p.hand.size} | Set: ${p.melds.size}", fontSize = 11.sp)
-                    }
-                }
-            }
+        room.jokerTemplate?.let { joker ->
+            Text("Kartu Contoh Joker: " + joker.rank.label + joker.suit.symbol + " • Dek: " + room.drawPile.size)
         }
 
-        Spacer(Modifier.height(10.dp))
-
-        // Deck tertutup + Joker contoh
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Card(
-                modifier = Modifier.size(width = 88.dp, height = 116.dp).clickable { onDrawClosed() },
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E3A5F))
-            ) {
-                Box(modifier = Modifier.fillMaxSize().padding(8.dp), contentAlignment = Alignment.Center) {
-                    Text(
-                        "DECK\n(${room.drawPile.size})",
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp
-                    )
-                }
-            }
-
-            Column {
-                Text("Contoh Joker (duplikasi):", fontSize = 12.sp)
-                Spacer(Modifier.height(4.dp))
-                room.jokerTemplate?.let { joker ->
-                    PlayingCardView(card = joker, selected = false, onClick = {})
-                }
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        // Tumpukan buangan terbuka
-        Text("Buangan Terbuka (ketuk kartu ke-N untuk ambil 2+1=3):", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(4.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+        Text("Buangan (ketuk untuk pilih):", fontWeight = FontWeight.SemiBold)
         LazyRow(
             contentPadding = PaddingValues(vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             itemsIndexed(room.discardPile) { idx, entry ->
-                val isChosen = selectedDiscardStartIndex != null && idx >= selectedDiscardStartIndex
                 PlayingCardView(
                     card = entry.card,
-                    selected = isChosen,
+                    selected = selectedDiscardStartIndex == idx,
                     onClick = { onSelectDiscardIndex(idx) }
                 )
             }
         }
 
-        Spacer(Modifier.height(8.dp))
-
-        // Kombinasi yang sudah turun di meja milik pemain
-        if (me != null && me.melds.isNotEmpty()) {
-            Text("Kombinasi Mejamu (${me.melds.size}):", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            me.melds.forEach { meld ->
-                val label = meld.cards.joinToString(" ") { "${it.rank.label}${it.suit.symbol}" }
-                Text("• $label", fontSize = 12.sp)
-            }
-            Spacer(Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+        Text("Pemain & Skor:", fontWeight = FontWeight.SemiBold)
+        room.players.forEach { p ->
+            Text(
+                p.name + " (Kursi " + p.seatIndex + "): " + p.hand.size + " kartu • Skor " + p.score +
+                    if (p.melds.isNotEmpty()) " • Set: " + p.melds.size else ""
+            )
         }
 
-        // Kartu di tangan
-        Text("Kartu di Tangan (${me?.hand?.size ?: 0}):", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(4.dp))
-        FlowRow(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+        Spacer(modifier = Modifier.weight(1f))
+
+        if (room.status == "ROUND_END") {
+            Button(
+                onClick = onNextRoundOrLobby,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (room.hostId == localPlayerId) "Mulai Ronde Berikutnya" else "Menunggu Host")
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
+        Text("Kartu Kamu (" + (me?.hand?.size ?: 0) + "):", fontWeight = FontWeight.SemiBold)
+        LazyRow(
+            contentPadding = PaddingValues(vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            me?.hand?.forEach { card ->
+            items(me?.hand ?: emptyList(), key = { it.id }) { card ->
                 PlayingCardView(
                     card = card,
                     selected = selectedHandCardIds.contains(card.id),
@@ -637,32 +569,45 @@ private fun TableScreen(
             }
         }
 
-        // Tombol aksi
-        if (room.status == "ROUND_END") {
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             Button(
-                onClick = onNextRound,
-                modifier = Modifier.fillMaxWidth()
+                onClick = onDrawClosed,
+                enabled = isMyTurn,
+                modifier = Modifier.weight(1f)
             ) {
-                Text("Lanjut Ronde Berikutnya")
+                Text("Ambil Dek")
             }
-        } else {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+            Button(
+                onClick = onTakeDiscard,
+                enabled = isMyTurn,
+                modifier = Modifier.weight(1f)
             ) {
-                Button(onClick = onDrawClosed, enabled = isMyTurn) {
-                    Text("Ambil Deck")
-                }
-                Button(onClick = onTakeDiscard, enabled = isMyTurn) {
-                    Text("Ambil Buangan (2+1)")
-                }
-                OutlinedButton(onClick = onPlayMeld, enabled = isMyTurn) {
-                    Text("Turun Set")
-                }
-                Button(onClick = onDiscardSelected, enabled = isMyTurn) {
-                    Text("Buang Kartu")
-                }
+                Text("Ambil Buangan (2+1)")
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            OutlinedButton(
+                onClick = onPlayMeld,
+                enabled = isMyTurn,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Turun Set")
+            }
+            Button(
+                onClick = onDiscardSelected,
+                enabled = isMyTurn,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Buang Kartu")
             }
         }
     }
@@ -683,17 +628,22 @@ private fun PlayingCardView(
             color = if (selected) MaterialTheme.colorScheme.primary else Color.Gray
         ),
         colors = CardDefaults.cardColors(containerColor = Color.White),
-        modifier = Modifier.width(64.dp).height(88.dp).clickable { onClick() }
+        modifier = Modifier
+            .width(64.dp)
+            .height(88.dp)
+            .clickable { onClick() }
     ) {
         Column(
-            modifier = Modifier.fillMaxSize().padding(6.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(6.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             Text(card.rank.label, color = suitColor, fontWeight = FontWeight.Bold, fontSize = 15.sp)
             Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Text(card.suit.symbol, color = suitColor, fontSize = 22.sp)
             }
-            Spacer(Modifier.width(1.dp))
+            Spacer(modifier = Modifier.width(1.dp))
         }
     }
 }
