@@ -46,6 +46,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bakoel.reminative.data.RoomRepository
 import com.bakoel.reminative.data.RoomSnapshot
+import com.bakoel.reminative.engine.BotTurnExecutor
+import kotlinx.coroutines.delay
 import com.bakoel.reminative.engine.Card
 import com.bakoel.reminative.engine.DiscardEntry
 import com.bakoel.reminative.engine.GameActionEngine
@@ -98,6 +100,54 @@ fun RemiAppRoot(
             roomState = snapshot
         }
     }
+
+    var isExecutingBotTurn by remember { mutableStateOf(false) }
+    LaunchedEffect(
+        roomState?.status,
+        roomState?.currentTurnSeat,
+        roomState?.roundNumber,
+        roomState?.discardPile?.size
+    ) {
+        val room = roomState ?: return@LaunchedEffect
+        val code = activeRoomCode ?: return@LaunchedEffect
+        if (room.status != "PLAYING") return@LaunchedEffect
+        if (room.hostId != localPlayerId) return@LaunchedEffect
+        if (isExecutingBotTurn) return@LaunchedEffect
+
+        val activePlayer = room.players.firstOrNull { it.seatIndex == room.currentTurnSeat }
+        if (!BotTurnExecutor.isBotPlayer(activePlayer)) return@LaunchedEffect
+
+        val joker = room.jokerTemplate ?: return@LaunchedEffect
+        isExecutingBotTurn = true
+        try {
+            delay(750L)
+            val turnRes = BotTurnExecutor.executeSimpleTurn(
+                players = room.players,
+                botPlayerId = activePlayer.id,
+                drawPile = room.drawPile,
+                discardPile = room.discardPile,
+                currentTurnSeat = room.currentTurnSeat,
+                turnDirection = room.turnDirection,
+                jokerTemplate = joker
+            )
+            turnRes.onSuccess { outcome ->
+                repository.applyTurnOutcome(code, outcome).onSuccess {
+                    statusBanner = if (outcome.roundEnded) {
+                        "Ronde selesai! Giliran ${activePlayer.name} menutup ronde."
+                    } else {
+                        "${activePlayer.name} selesai bermain."
+                    }
+                }.onFailure { err ->
+                    statusBanner = "Gagal sinkron giliran bot: ${err.message}"
+                }
+            }.onFailure { err ->
+                statusBanner = "Error giliran bot: ${err.message}"
+            }
+        } finally {
+            isExecutingBotTurn = false
+        }
+    }
+
 
     val currentRoom = roomState
     if (activeRoomCode == null || currentRoom == null) {
@@ -388,6 +438,7 @@ private fun RoomWaitingScreen(
     room: RoomSnapshot,
     localPlayerId: String,
     statusBanner: String,
+    onAddBot: () -> Unit,
     onStartGame: () -> Unit,
     onLeaveRoom: () -> Unit
 ) {
@@ -418,6 +469,14 @@ private fun RoomWaitingScreen(
         }
 
         if (isHost) {
+            OutlinedButton(
+                onClick = onAddBot,
+                enabled = room.players.size < 10,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Tambah Bot")
+            }
+            Spacer(modifier = Modifier.height(8.dp))
             Button(
                 onClick = onStartGame,
                 enabled = room.players.size in 2..10,

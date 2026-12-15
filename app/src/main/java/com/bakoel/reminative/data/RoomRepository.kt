@@ -7,6 +7,7 @@ import com.bakoel.reminative.engine.PlayerState
 import com.bakoel.reminative.engine.Rank
 import com.bakoel.reminative.engine.RemiRuleEngine
 import com.bakoel.reminative.engine.Suit
+import com.bakoel.reminative.engine.TurnActionOutcome
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
@@ -110,6 +111,46 @@ class RoomRepository(
         }
     }
 
+    suspend fun addBotPlayer(roomCode: String): Result<Unit> {
+        return try {
+            val snap = roomsRef.child(roomCode).get().await()
+            if (!snap.exists()) {
+                return Result.failure(IllegalArgumentException("Room $roomCode tidak ditemukan."))
+            }
+            val currentStatus = snap.child("status").getValue(String::class.java) ?: "LOBBY"
+            if (currentStatus != "LOBBY") {
+                return Result.failure(IllegalStateException("Bot hanya bisa ditambahkan saat di LOBBY."))
+            }
+
+            val existingPlayers = parsePlayers(snap.child("players")).sortedBy { it.seatIndex }
+            if (existingPlayers.size >= 10) {
+                return Result.failure(IllegalStateException("Room sudah penuh (maksimal 10 pemain)."))
+            }
+
+            val botNumber = existingPlayers.count { it.id.startsWith("bot_") } + 1
+            var botId = "bot_$botNumber"
+            var counter = botNumber
+            while (existingPlayers.any { it.id == botId }) {
+                counter += 1
+                botId = "bot_$counter"
+            }
+
+            val botMap = mapOf(
+                "id" to botId,
+                "name" to "Bot Remi $botNumber",
+                "seatIndex" to existingPlayers.size,
+                "score" to 0,
+                "hand" to emptyList<Any>(),
+                "melds" to emptyList<Any>()
+            )
+
+            roomsRef.child(roomCode).child("players").child(botId).setValue(botMap).await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     suspend fun startNewRound(roomCode: String): Result<Unit> {
         return try {
             val snap = roomsRef.child(roomCode).get().await()
@@ -178,6 +219,40 @@ class RoomRepository(
                 "jokerTemplate" to cardToMap(jokerTemplate),
                 "drawPile" to deck.map { cardToMap(it) },
                 "discardPile" to initialDiscard.map { entry ->
+                    mapOf(
+                        "card" to cardToMap(entry.card),
+                        "discardedByPlayerId" to entry.discardedByPlayerId
+                    )
+                },
+                "players" to playersMap
+            )
+
+            roomsRef.child(roomCode).updateChildren(updates).await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun applyTurnOutcome(roomCode: String, outcome: TurnActionOutcome): Result<Unit> {
+        return try {
+            val playersMap = outcome.nextPlayers.associate { p ->
+                p.id to mapOf(
+                    "id" to p.id,
+                    "name" to p.name,
+                    "seatIndex" to p.seatIndex,
+                    "score" to p.score,
+                    "hand" to p.hand.map { cardToMap(it) },
+                    "melds" to p.melds.map { meldToMap(it) }
+                )
+            }
+
+            val updates = mapOf<String, Any>(
+                "status" to if (outcome.roundEnded) "ROUND_END" else "PLAYING",
+                "turnDirection" to outcome.nextTurnDirection,
+                "currentTurnSeat" to outcome.nextTurnSeat,
+                "drawPile" to outcome.nextDrawPile.map { cardToMap(it) },
+                "discardPile" to outcome.nextDiscardPile.map { entry ->
                     mapOf(
                         "card" to cardToMap(entry.card),
                         "discardedByPlayerId" to entry.discardedByPlayerId
