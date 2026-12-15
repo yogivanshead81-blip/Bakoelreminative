@@ -21,146 +21,184 @@ data class RoomSnapshot(
     val roomCode: String = "",
     val hostId: String = "",
     val status: String = "LOBBY", // LOBBY, PLAYING, ROUND_END
-    val turnDirection: Int = 1,
+    val roundNumber: Int = 0,
+    val turnDirection: Int = 1, // 1 = searah, -1 = berbalik
     val currentTurnSeat: Int = 0,
     val jokerTemplate: Card? = null,
+    val players: List<PlayerState> = emptyList(),
     val drawPile: List<Card> = emptyList(),
-    val discardPile: List<DiscardEntry> = emptyList(),
-    val players: List<PlayerState> = emptyList()
+    val discardPile: List<DiscardEntry> = emptyList()
 )
 
 class RoomRepository(
-    private val db: FirebaseDatabase = FirebaseDatabase.getInstance()
+    private val database: FirebaseDatabase = FirebaseDatabase.getInstance()
 ) {
-    private fun roomsRef() = db.getReference("remi_rooms")
-
-    private fun generateRoomCode(): String {
-        return Random.nextInt(1000, 10000).toString()
-    }
+    private val roomsRef = database.getReference("remi_rooms")
 
     suspend fun createRoom(hostId: String, hostName: String): Result<String> {
-        return runCatching {
-            var code = generateRoomCode()
-            while (roomsRef().child(code).get().await().exists()) {
-                code = generateRoomCode()
+        return try {
+            var code = ""
+            repeat(10) {
+                val candidate = Random.nextInt(1000, 10000).toString()
+                val snap = roomsRef.child(candidate).get().await()
+                if (!snap.exists()) {
+                    code = candidate
+                    return@repeat
+                }
+            }
+            if (code.isEmpty()) {
+                code = (1000 + (System.currentTimeMillis() % 9000).toInt()).toString()
             }
 
-            val hostPlayer = mapOf(
+            val initialPlayerMap = mapOf(
                 "id" to hostId,
                 "name" to hostName,
                 "seatIndex" to 0,
                 "score" to 0,
-                "hand" to emptyList>(),
-                "melds" to emptyList>()
+                "hand" to emptyList<Any>(),
+                "melds" to emptyList<Any>()
             )
 
-            val roomData = mapOf(
+            val roomData = mapOf<String, Any>(
                 "roomCode" to code,
                 "hostId" to hostId,
                 "status" to "LOBBY",
+                "roundNumber" to 0,
                 "turnDirection" to 1,
                 "currentTurnSeat" to 0,
-                "players" to mapOf(hostId to hostPlayer),
-                "drawPile" to emptyList>(),
-                "discardPile" to emptyList>()
+                "players" to mapOf(hostId to initialPlayerMap),
+                "drawPile" to emptyList<Any>(),
+                "discardPile" to emptyList<Any>()
             )
 
-            roomsRef().child(code).setValue(roomData).await()
-            code
+            roomsRef.child(code).setValue(roomData).await()
+            Result.success(code)
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
     suspend fun joinRoom(roomCode: String, playerId: String, playerName: String): Result<Unit> {
-        return runCatching {
-            val snap = roomsRef().child(roomCode).get().await()
-            require(snap.exists()) { "Room dengan kode $roomCode tidak ditemukan." }
+        return try {
+            val snap = roomsRef.child(roomCode).get().await()
+            if (!snap.exists()) {
+                return Result.failure(IllegalArgumentException("Room $roomCode tidak ditemukan."))
+            }
 
-            val status = snap.child("status").getValue(String::class.java) ?: "LOBBY"
-            require(status == "LOBBY") { "Permainan sudah dimulai." }
+            val existingPlayers = parsePlayers(snap.child("players"))
+            if (existingPlayers.size >= 10 && existingPlayers.none { it.id == playerId }) {
+                return Result.failure(IllegalStateException("Room sudah penuh (maksimal 10 pemain)."))
+            }
 
-            val playersSnap = snap.child("players")
-            val currentCount = playersSnap.childrenCount.toInt()
-            require(currentCount < 10) { "Room sudah penuh (maksimal 10 pemain)." }
-            require(!playersSnap.hasChild(playerId)) { "Pemain sudah berada di room." }
+            val existing = existingPlayers.firstOrNull { it.id == playerId }
+            val seatIndex = existing?.seatIndex ?: existingPlayers.size
+            val score = existing?.score ?: 0
 
-            val newPlayer = mapOf(
+            val playerMap = mapOf(
                 "id" to playerId,
                 "name" to playerName,
-                "seatIndex" to currentCount,
-                "score" to 0,
-                "hand" to emptyList>(),
-                "melds" to emptyList>()
+                "seatIndex" to seatIndex,
+                "score" to score,
+                "hand" to (existing?.hand?.map { cardToMap(it) } ?: emptyList<Any>()),
+                "melds" to (existing?.melds?.map { meldToMap(it) } ?: emptyList<Any>())
             )
 
-            roomsRef().child(roomCode).child("players").child(playerId).setValue(newPlayer).await()
+            roomsRef.child(roomCode).child("players").child(playerId).setValue(playerMap).await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
     suspend fun startNewRound(roomCode: String): Result<Unit> {
-        return runCatching {
-            val snap = roomsRef().child(roomCode).get().await()
-            require(snap.exists()) { "Room tidak ditemukan." }
+        return try {
+            val snap = roomsRef.child(roomCode).get().await()
+            if (!snap.exists()) {
+                return Result.failure(IllegalArgumentException("Room tidak ditemukan."))
+            }
 
-            val players = parsePlayers(snap.child("players")).sortedBy { it.seatIndex }
-            require(players.size in 2..10) { "Jumlah pemain harus 2 sampai 10 orang." }
+            val currentPlayers = parsePlayers(snap.child("players"))
+            if (currentPlayers.size !in 2..10) {
+                return Result.failure(IllegalStateException("Butuh 2 sampai 10 pemain untuk memulai."))
+            }
 
-            val cardsPerPlayer = RemiRuleEngine.initialCardsPerPlayer(players.size)
-            val deck = RemiRuleEngine.createDeck(players.size, shuffle = true).toMutableList()
+            val currentRound = (snap.child("roundNumber").getValue(Int::class.java) ?: 0) + 1
+            val currentDirection = snap.child("turnDirection").getValue(Int::class.java) ?: 1
 
-            val updatedPlayersMap = mutableMapOf<String, Any>()
-            for (p in players) {
-                val dealt = mutableListOf<Card>()
-                repeat(cardsPerPlayer) {
-                    if (deck.isNotEmpty()) dealt.add(deck.removeFirst())
-                }
-                updatedPlayersMap[p.id] = mapOf(
+            val dealt = RemiRuleEngine.dealNewRound(
+                players = currentPlayers.sortedBy { it.seatIndex },
+                roundNumber = currentRound,
+                turnDirection = currentDirection
+            )
+
+            val starterSeat = dealt.players.firstOrNull()?.seatIndex ?: 0
+            val playersMap = dealt.players.associate { p ->
+                p.id to mapOf(
                     "id" to p.id,
                     "name" to p.name,
                     "seatIndex" to p.seatIndex,
                     "score" to p.score,
-                    "hand" to dealt.map { it.toMap() },
-                    "melds" to emptyList>()
+                    "hand" to p.hand.map { cardToMap(it) },
+                    "melds" to p.melds.map { meldToMap(it) }
                 )
             }
 
-            require(deck.isNotEmpty()) { "Deck tidak cukup untuk menentukan Joker." }
-            val jokerTemplate = deck.random()
-            val prevDirection = snap.child("turnDirection").getValue(Int::class.java) ?: 1
-
-            val updates = mapOf<String, Any?>(
+            val updates = mapOf<String, Any>(
                 "status" to "PLAYING",
-                "turnDirection" to prevDirection,
-                "currentTurnSeat" to 0,
-                "jokerTemplate" to jokerTemplate.toMap(),
-                "drawPile" to deck.map { it.toMap() },
-                "discardPile" to emptyList>(),
-                "players" to updatedPlayersMap
+                "roundNumber" to currentRound,
+                "turnDirection" to dealt.turnDirection,
+                "currentTurnSeat" to starterSeat,
+                "jokerTemplate" to cardToMap(dealt.jokerTemplate),
+                "drawPile" to dealt.drawPile.map { cardToMap(it) },
+                "discardPile" to dealt.discardPile.map { entry ->
+                    mapOf(
+                        "card" to cardToMap(entry.card),
+                        "discardedByPlayerId" to entry.discardedByPlayerId
+                    )
+                },
+                "players" to playersMap
             )
 
-            roomsRef().child(roomCode).updateChildren(updates).await()
+            roomsRef.child(roomCode).updateChildren(updates).await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
     fun observeRoom(roomCode: String): Flow<RoomSnapshot?> = callbackFlow {
-        val ref = roomsRef().child(roomCode)
+        val ref = roomsRef.child(roomCode)
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 if (!snapshot.exists()) {
                     trySend(null)
                     return
                 }
-                val room = RoomSnapshot(
-                    roomCode = snapshot.child("roomCode").getValue(String::class.java) ?: roomCode,
-                    hostId = snapshot.child("hostId").getValue(String::class.java) ?: "",
-                    status = snapshot.child("status").getValue(String::class.java) ?: "LOBBY",
-                    turnDirection = snapshot.child("turnDirection").getValue(Int::class.java) ?: 1,
-                    currentTurnSeat = snapshot.child("currentTurnSeat").getValue(Int::class.java) ?: 0,
-                    jokerTemplate = parseCard(snapshot.child("jokerTemplate")),
-                    drawPile = parseCardList(snapshot.child("drawPile")),
-                    discardPile = parseDiscardList(snapshot.child("discardPile")),
-                    players = parsePlayers(snapshot.child("players")).sortedBy { it.seatIndex }
+                val roomCodeVal = snapshot.child("roomCode").getValue(String::class.java) ?: roomCode
+                val hostIdVal = snapshot.child("hostId").getValue(String::class.java) ?: ""
+                val statusVal = snapshot.child("status").getValue(String::class.java) ?: "LOBBY"
+                val roundNumberVal = snapshot.child("roundNumber").getValue(Int::class.java) ?: 0
+                val turnDirectionVal = snapshot.child("turnDirection").getValue(Int::class.java) ?: 1
+                val currentTurnSeatVal = snapshot.child("currentTurnSeat").getValue(Int::class.java) ?: 0
+                val jokerVal = parseCard(snapshot.child("jokerTemplate"))
+                val playersVal = parsePlayers(snapshot.child("players")).sortedBy { it.seatIndex }
+                val drawPileVal = parseCardList(snapshot.child("drawPile"))
+                val discardPileVal = parseDiscardPile(snapshot.child("discardPile"))
+
+                trySend(
+                    RoomSnapshot(
+                        roomCode = roomCodeVal,
+                        hostId = hostIdVal,
+                        status = statusVal,
+                        roundNumber = roundNumberVal,
+                        turnDirection = turnDirectionVal,
+                        currentTurnSeat = currentTurnSeatVal,
+                        jokerTemplate = jokerVal,
+                        players = playersVal,
+                        drawPile = drawPileVal,
+                        discardPile = discardPileVal
+                    )
                 )
-                trySend(room)
             }
 
             override fun onCancelled(error: DatabaseError) {
@@ -171,68 +209,82 @@ class RoomRepository(
         awaitClose { ref.removeEventListener(listener) }
     }
 
-    private fun Card.toMap(): Map<String, Any> = mapOf(
-        "id" to id,
-        "rank" to rank.name,
-        "suit" to suit.name
-    )
-
-    private fun parseCard(snap: DataSnapshot): Card? {
-        if (!snap.exists()) return null
-        val id = snap.child("id").getValue(String::class.java) ?: return null
-        val rankName = snap.child("rank").getValue(String::class.java) ?: return null
-        val suitName = snap.child("suit").getValue(String::class.java) ?: return null
-        val rank = runCatching { Rank.valueOf(rankName) }.getOrNull() ?: return null
-        val suit = runCatching { Suit.valueOf(suitName) }.getOrNull() ?: return null
-        return Card(id = id, rank = rank, suit = suit)
-    }
-
-    private fun parseCardList(snap: DataSnapshot): List<Card> {
-        if (!snap.exists()) return emptyList()
-        return snap.children.mapNotNull { parseCard(it) }
-    }
-
-    private fun parseDiscardList(snap: DataSnapshot): List<DiscardEntry> {
-        if (!snap.exists()) return emptyList()
-        return snap.children.mapNotNull { child ->
-            val card = parseCard(child.child("card")) ?: return@mapNotNull null
-            val byId = child.child("discardedByPlayerId").getValue(String::class.java) ?: ""
-            DiscardEntry(card = card, discardedByPlayerId = byId)
-        }
-    }
-
-    private fun parseMelds(snap: DataSnapshot): List<Meld> {
-        if (!snap.exists()) return emptyList()
-        return snap.children.mapNotNull { meldSnap ->
-            val cards = parseCardList(meldSnap.child("cards"))
-            if (cards.isEmpty()) return@mapNotNull null
-            val effMap = mutableMapOf<String, Rank>()
-            meldSnap.child("effectiveRanks").children.forEach { entry ->
-                val key = entry.key ?: return@forEach
-                val valStr = entry.getValue(String::class.java) ?: return@forEach
-                runCatching { Rank.valueOf(valStr) }.getOrNull()?.let { effMap[key] = it }
-            }
-            Meld(cards = cards, effectiveRanks = effMap)
-        }
-    }
-
-    private fun parsePlayers(snap: DataSnapshot): List<PlayerState> {
-        if (!snap.exists()) return emptyList()
-        return snap.children.mapNotNull { pSnap ->
-            val id = pSnap.child("id").getValue(String::class.java) ?: return@mapNotNull null
+    private fun parsePlayers(playersSnap: DataSnapshot): List<PlayerState> {
+        val list = mutableListOf<PlayerState>()
+        for (pSnap in playersSnap.children) {
+            val id = pSnap.child("id").getValue(String::class.java) ?: pSnap.key ?: continue
             val name = pSnap.child("name").getValue(String::class.java) ?: "Pemain"
             val seatIndex = pSnap.child("seatIndex").getValue(Int::class.java) ?: 0
             val score = pSnap.child("score").getValue(Int::class.java) ?: 0
             val hand = parseCardList(pSnap.child("hand"))
             val melds = parseMelds(pSnap.child("melds"))
-            PlayerState(
-                id = id,
-                name = name,
-                seatIndex = seatIndex,
-                hand = hand,
-                melds = melds,
-                score = score
+            list.add(
+                PlayerState(
+                    id = id,
+                    name = name,
+                    seatIndex = seatIndex,
+                    hand = hand,
+                    melds = melds,
+                    score = score
+                )
             )
         }
+        return list
     }
+
+    private fun parseCardList(listSnap: DataSnapshot): List<Card> {
+        val result = mutableListOf<Card>()
+        for (item in listSnap.children) {
+            parseCard(item)?.let { result.add(it) }
+        }
+        return result
+    }
+
+    private fun parseCard(cardSnap: DataSnapshot): Card? {
+        if (!cardSnap.exists()) return null
+        val id = cardSnap.child("id").getValue(String::class.java) ?: return null
+        val rankName = cardSnap.child("rank").getValue(String::class.java) ?: return null
+        val suitName = cardSnap.child("suit").getValue(String::class.java) ?: return null
+        val rank = runCatching { Rank.valueOf(rankName) }.getOrNull() ?: return null
+        val suit = runCatching { Suit.valueOf(suitName) }.getOrNull() ?: return null
+        return Card(id = id, rank = rank, suit = suit)
+    }
+
+    private fun parseDiscardPile(discardSnap: DataSnapshot): List<DiscardEntry> {
+        val list = mutableListOf<DiscardEntry>()
+        for (item in discardSnap.children) {
+            val card = parseCard(item.child("card")) ?: continue
+            val discardedBy = item.child("discardedByPlayerId").getValue(String::class.java) ?: ""
+            list.add(DiscardEntry(card = card, discardedByPlayerId = discardedBy))
+        }
+        return list
+    }
+
+    private fun parseMelds(meldsSnap: DataSnapshot): List<Meld> {
+        val result = mutableListOf<Meld>()
+        for (mSnap in meldsSnap.children) {
+            val cards = parseCardList(mSnap.child("cards"))
+            if (cards.isEmpty()) continue
+            val effMap = mutableMapOf<String, Rank>()
+            for (effItem in mSnap.child("effectiveRanks").children) {
+                val k = effItem.key ?: continue
+                val rName = effItem.getValue(String::class.java) ?: continue
+                val r = runCatching { Rank.valueOf(rName) }.getOrNull() ?: continue
+                effMap[k] = r
+            }
+            result.add(Meld(cards = cards, effectiveRanks = effMap))
+        }
+        return result
+    }
+
+    private fun cardToMap(card: Card): Map<String, Any> = mapOf(
+        "id" to card.id,
+        "rank" to card.rank.name,
+        "suit" to card.suit.name
+    )
+
+    private fun meldToMap(meld: Meld): Map<String, Any> = mapOf(
+        "cards" to meld.cards.map { cardToMap(it) },
+        "effectiveRanks" to meld.effectiveRanks.mapValues { it.value.name }
+    )
 }
