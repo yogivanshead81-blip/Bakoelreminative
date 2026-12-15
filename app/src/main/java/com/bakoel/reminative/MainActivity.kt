@@ -192,7 +192,18 @@ fun RemiAppRoot(
             room = currentRoom,
             localPlayerId = localPlayerId,
             statusBanner = statusBanner,
-            onStartGame = {
+            onAddBot = {
+                    scope.launch {
+                        val code = activeRoomCode ?: return@launch
+                        val res = repository.addBotPlayer(code)
+                        res.onSuccess {
+                            statusBanner = "Bot ditambahkan ke room $code."
+                        }.onFailure { err ->
+                            statusBanner = "Gagal tambah bot: ${err.message}"
+                        }
+                    }
+                },
+                onStartGame = {
                 scope.launch {
                     val res = repository.startNewRound(currentRoom.roomCode)
                     res.onFailure { err ->
